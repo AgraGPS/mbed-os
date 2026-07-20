@@ -176,6 +176,9 @@ static void _serial_init_direct(serial_t *obj, const serial_pinmap_t *pinmap)
     obj_s->databits = UART_WORDLENGTH_8B;
     obj_s->stopbits = UART_STOPBITS_1;
     obj_s->parity   = UART_PARITY_NONE;
+#if defined(STM32_SERIAL_7BIT_EMULATION)
+    obj_s->bitbang  = 0;
+#endif
 
 #if DEVICE_SERIAL_FC
     obj_s->hw_flow_ctl = UART_HWCONTROL_NONE;
@@ -473,11 +476,29 @@ void serial_baud(serial_t *obj, int baudrate)
     if (init_uart(obj) != HAL_OK) {
         debug("Cannot initialize UART with baud rate %u\n", baudrate);
     }
+
+#if defined(STM32_SERIAL_7BIT_EMULATION)
+    // init_uart() just reclaimed the RX pin as a USART alternate function.
+    // If this port is running bit-banged 7N1, take the pin back as a GPIO so a
+    // baud change after set_format() doesn't silently disable the receiver.
+    if (obj_s->bitbang) {
+        serial7n1_bitbang_configure(obj);
+    }
+#endif
 }
 
 void serial_format(serial_t *obj, int data_bits, SerialParity parity, int stop_bits)
 {
     struct serial_s *obj_s = SERIAL_S(obj);
+
+#if defined(STM32_SERIAL_7BIT_EMULATION)
+    // Leaving any previously-selected bit-banged 7N1 mode: release the RX line
+    // and timer before applying the new (hardware) format below.
+    if (obj_s->bitbang) {
+        serial7n1_bitbang_teardown(obj);
+        obj_s->bitbang = 0;
+    }
+#endif
 
     switch (parity) {
         case ParityOdd:
@@ -500,6 +521,13 @@ void serial_format(serial_t *obj, int data_bits, SerialParity parity, int stop_b
             } else {
 #if defined UART_WORDLENGTH_7B
                 obj_s->databits = UART_WORDLENGTH_7B;
+#elif defined(STM32_SERIAL_7BIT_EMULATION)
+                // No hardware 7-bit word length on this family: receive 7N1
+                // with a bit-banged software UART that frames correctly even
+                // for gapless streams. The USART itself is left at 8N1 so it
+                // can still be used for TX; only RX is taken over.
+                obj_s->databits = UART_WORDLENGTH_8B;
+                obj_s->bitbang = 1;
 #else
                 error("7-bit data format without parity is not supported");
 #endif
@@ -531,6 +559,15 @@ void serial_format(serial_t *obj, int data_bits, SerialParity parity, int stop_b
     }
 
     init_uart(obj);
+
+#if defined(STM32_SERIAL_7BIT_EMULATION)
+    // init_uart() just (re)claimed the RX pin as a USART alternate function;
+    // for bit-banged 7N1 we take it back as a sampled GPIO input. Must run
+    // after init_uart so it wins.
+    if (obj_s->bitbang) {
+        serial7n1_bitbang_configure(obj);
+    }
+#endif
 }
 
 const PinMap *serial_tx_pinmap()
@@ -572,6 +609,11 @@ const PinMap *serial_rts_pinmap()
 int serial_readable(serial_t *obj)
 {
     struct serial_s *obj_s = SERIAL_S(obj);
+#if defined(STM32_SERIAL_7BIT_EMULATION)
+    if (obj_s->bitbang) {
+        return serial7n1_bitbang_readable(obj);
+    }
+#endif
     UART_HandleTypeDef *huart = &uart_handlers[obj_s->index];
     /*  To avoid a target blocking case, let's check for
      *  possible OVERRUN error and discard it

@@ -16,6 +16,10 @@
 #if DEVICE_SERIAL
 
 #include "serial_api_hal.h"
+#if defined(STM32_SERIAL_7BIT_EMULATION)
+#include "gpio_api.h"
+#include "pinmap.h"
+#endif
 
 #if defined (TARGET_STM32F401xC) || defined (TARGET_STM32F401xE) || defined (TARGET_STM32F410xB) || defined (TARGET_STM32F411xE)
 #define UART_NUM (3)
@@ -153,6 +157,15 @@ void serial_irq_set(serial_t *obj, SerialIrq irq, uint32_t enable)
     IRQn_Type irq_n = (IRQn_Type)0;
     uint32_t vector = 0;
 
+#if defined(STM32_SERIAL_7BIT_EMULATION)
+    // In bit-banged 7N1 mode the RX "interrupt" is the TIM7 sampler, not the
+    // USART RXNE interrupt. TX still uses the USART, so let TxIrq fall through.
+    if (obj_s->bitbang && irq == RxIrq) {
+        serial7n1_bitbang_set_irq(obj, enable);
+        return;
+    }
+#endif
+
     switch (obj_s->uart) {
 #if defined(USART1_BASE)
         case UART_1:
@@ -256,6 +269,12 @@ int serial_getc(serial_t *obj)
     struct serial_s *obj_s = SERIAL_S(obj);
     UART_HandleTypeDef *huart = &uart_handlers[obj_s->index];
 
+#if defined(STM32_SERIAL_7BIT_EMULATION)
+    if (obj_s->bitbang) {
+        while (!serial_readable(obj));
+        return serial7n1_bitbang_getc(obj);
+    }
+#endif
     while (!serial_readable(obj));
     if (obj_s->parity == UART_PARITY_NONE) {
         return (int)(huart->Instance->DR & 0x1FF);
@@ -801,5 +820,229 @@ void serial_set_flow_control(serial_t *obj, FlowControl type, PinName rxflow, Pi
 }
 
 #endif /* DEVICE_SERIAL_FC */
+
+#if defined(STM32_SERIAL_7BIT_EMULATION)
+/******************************************************************************
+ * BIT-BANGED 7N1 SOFTWARE UART (RX ONLY)
+ *
+ * The F4 USART cannot frame 7-bit, no-parity data, and reading such a stream
+ * as 8N1 desynchronises on gapless traffic. Instead we sample the RX pin as a
+ * GPIO from a periodic TIM7 interrupt running at OVERSAMPLE ticks per bit, and
+ * reconstruct each frame in software: detect the start-bit edge, sample the 7
+ * data bits at their centres (LSB first), then return to idle for the stop
+ * bit. Because we re-detect the start edge for every frame, framing is correct
+ * regardless of how the far end paces its bytes, including back-to-back with
+ * no idle gap.
+ *
+ * Assembled bytes are pushed to a ring buffer and the registered mbed RX
+ * interrupt handler is invoked, so BufferedSerial drains them exactly as it
+ * would for a hardware UART. A single 7N1 port is supported at a time.
+ ******************************************************************************/
+
+#define BB_OVERSAMPLE   8u   // GPIO samples per bit period
+#define BB_RXBUF_SIZE   64u  // must be a power of two
+
+enum { BB_IDLE = 0, BB_START, BB_DATA, BB_STOP };
+
+static struct {
+    volatile uint8_t   active;
+    GPIO_TypeDef      *port;
+    uint16_t           pin_mask;
+    int                index;      // serial index, for RX-irq dispatch
+    volatile uint8_t   state;
+    volatile uint16_t  tick;       // sample ticks since state entry
+    volatile uint8_t   bitpos;
+    volatile uint8_t   shift;
+    volatile uint8_t   buf[BB_RXBUF_SIZE];
+    volatile uint16_t  head;
+    volatile uint16_t  tail;
+} bb;
+
+#if defined(TIM7)
+
+// Sample the RX line once; advance the receive state machine. Called at
+// BB_OVERSAMPLE Hz-per-bit from the TIM7 update interrupt.
+static void serial7n1_bitbang_sample(void)
+{
+    uint32_t level = (bb.port->IDR & bb.pin_mask) ? 1u : 0u;
+
+    switch (bb.state) {
+        case BB_IDLE:
+            // A low sample while idle is a candidate start bit.
+            if (level == 0u) {
+                bb.state = BB_START;
+                bb.tick = 0u;
+            }
+            break;
+
+        case BB_START:
+            // Confirm the start bit is still low at its centre; reject glitches.
+            if (++bb.tick >= (BB_OVERSAMPLE / 2u)) {
+                if (level != 0u) {
+                    bb.state = BB_IDLE;      // false start
+                } else {
+                    bb.state = BB_DATA;
+                    bb.tick = 0u;
+                    bb.bitpos = 0u;
+                    bb.shift = 0u;
+                }
+            }
+            break;
+
+        case BB_DATA:
+            // Sample each data bit one full bit period after the last, i.e. at
+            // its centre (LSB first).
+            if (++bb.tick >= BB_OVERSAMPLE) {
+                bb.tick = 0u;
+                bb.shift |= (uint8_t)(level << bb.bitpos);
+                if (++bb.bitpos >= 7u) {
+                    bb.state = BB_STOP;
+                }
+            }
+            break;
+
+        case BB_STOP:
+            // One bit period after the last data bit we are in the stop bit.
+            // Accept the byte regardless of the stop level (framing errors on a
+            // read-only line are not actionable) and return to idle so the next
+            // start edge is caught immediately.
+            if (++bb.tick >= BB_OVERSAMPLE) {
+                uint16_t next = (uint16_t)((bb.head + 1u) & (BB_RXBUF_SIZE - 1u));
+                if (next != bb.tail) {
+                    bb.buf[bb.head] = (uint8_t)(bb.shift & 0x7Fu);
+                    bb.head = next;
+                }
+                bb.state = BB_IDLE;
+                bb.tick = 0u;
+                if (irq_handler) {
+                    irq_handler(serial_irq_ids[bb.index], RxIrq);
+                }
+            }
+            break;
+
+        default:
+            bb.state = BB_IDLE;
+            break;
+    }
+}
+
+void TIM7_IRQHandler(void)
+{
+    if (TIM7->SR & TIM_SR_UIF) {
+        TIM7->SR = (uint16_t)~TIM_SR_UIF; // clear update flag
+        serial7n1_bitbang_sample();
+    }
+}
+
+void serial7n1_bitbang_configure(serial_t *obj)
+{
+    struct serial_s *obj_s = SERIAL_S(obj);
+    PinName rx = obj_s->pin_rx;
+    static gpio_t rx_gpio;
+
+    // Re-claim the RX pin from the USART as a pulled-up GPIO input (idle high).
+    gpio_init_in_ex(&rx_gpio, rx, PullUp);
+
+    bb.index    = obj_s->index;
+    bb.port     = (GPIO_TypeDef *)(GPIOA_BASE + 0x400UL * (uint32_t)STM_PORT(rx));
+    bb.pin_mask = (uint16_t)(1u << STM_PIN(rx));
+    bb.state    = BB_IDLE;
+    bb.tick     = 0u;
+    bb.head     = 0u;
+    bb.tail     = 0u;
+    bb.active   = 1u;
+
+    // BufferedSerial enables RxIrq once, at construction, which is before
+    // set_format() switches this port into 7N1 mode -- so serial_irq_set()
+    // already ran (against the USART path) and will not run again on its own.
+    // Start the sampler here so reception actually begins. 7N1 is an RX
+    // configuration, so unconditionally enabling the receiver is correct, and
+    // this is idempotent if serial_irq_set() does drive it later.
+    serial7n1_bitbang_set_irq(obj, 1);
+}
+
+void serial7n1_bitbang_set_irq(serial_t *obj, uint32_t enable)
+{
+    struct serial_s *obj_s = SERIAL_S(obj);
+
+    if (enable) {
+        // Timer input clock: doubled when the APB1 prescaler is not 1.
+        uint32_t pclk1   = HAL_RCC_GetPCLK1Freq();
+        uint32_t tim_clk = (RCC->CFGR & RCC_CFGR_PPRE1_2) ? (pclk1 * 2u) : pclk1;
+        uint32_t target  = obj_s->baudrate * BB_OVERSAMPLE;
+        uint32_t psc     = 0u;
+        uint32_t period  = (target != 0u) ? ((tim_clk + target / 2u) / target) : 1u;
+
+        while (period > 0xFFFFu) {
+            psc++;
+            period = (tim_clk + (target * (psc + 1u)) / 2u) / (target * (psc + 1u));
+        }
+        if (period == 0u) {
+            period = 1u;
+        }
+
+        bb.state = BB_IDLE;
+        bb.tick  = 0u;
+
+        __HAL_RCC_TIM7_CLK_ENABLE();
+        TIM7->CR1 = 0u;
+        TIM7->PSC = (uint16_t)psc;
+        TIM7->ARR = (uint16_t)(period - 1u);
+        TIM7->EGR = TIM_EGR_UG;          // load PSC/ARR, clear counter
+        TIM7->SR  = 0u;                  // clear any pending update flag
+        TIM7->DIER = TIM_DIER_UIE;       // enable update interrupt
+        NVIC_SetVector(TIM7_IRQn, (uint32_t)&TIM7_IRQHandler);
+        NVIC_SetPriority(TIM7_IRQn, 1);
+        NVIC_EnableIRQ(TIM7_IRQn);
+        TIM7->CR1 = TIM_CR1_CEN;         // start
+    } else {
+        TIM7->CR1  = 0u;                 // stop counter
+        TIM7->DIER = 0u;
+        NVIC_DisableIRQ(TIM7_IRQn);
+    }
+}
+
+void serial7n1_bitbang_teardown(serial_t *obj)
+{
+    (void)obj;
+    TIM7->CR1  = 0u;
+    TIM7->DIER = 0u;
+    NVIC_DisableIRQ(TIM7_IRQn);
+    bb.active = 0u;
+    bb.state  = BB_IDLE;
+    bb.head   = 0u;
+    bb.tail   = 0u;
+}
+
+#else /* !defined(TIM7) */
+
+void serial7n1_bitbang_configure(serial_t *obj)
+{
+    (void)obj;
+    error("bit-banged 7N1 receive requires TIM7, which this target lacks");
+}
+void serial7n1_bitbang_set_irq(serial_t *obj, uint32_t enable) { (void)obj; (void)enable; }
+void serial7n1_bitbang_teardown(serial_t *obj) { (void)obj; }
+
+#endif /* defined(TIM7) */
+
+int serial7n1_bitbang_readable(serial_t *obj)
+{
+    (void)obj;
+    return (bb.head != bb.tail) ? 1 : 0;
+}
+
+int serial7n1_bitbang_getc(serial_t *obj)
+{
+    (void)obj;
+    if (bb.head == bb.tail) {
+        return 0; // no data (callers gate on serial_readable first)
+    }
+    uint8_t c = bb.buf[bb.tail];
+    bb.tail = (uint16_t)((bb.tail + 1u) & (BB_RXBUF_SIZE - 1u));
+    return (int)c;
+}
+
+#endif /* STM32_SERIAL_7BIT_EMULATION */
 
 #endif /* DEVICE_SERIAL */

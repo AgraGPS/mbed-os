@@ -57,6 +57,15 @@ struct pwmout_s {
     uint8_t inverted;
 };
 
+/* The STM32F4 USART has no M1 bit, so the HAL supports only 8- and 9-bit word
+ * lengths; a true 7-bit, no-parity frame cannot be selected in hardware, and
+ * receiving 7N1 by running the USART at 8N1 loses byte framing whenever the
+ * far end sends bytes with no idle gap. When this capability is defined,
+ * requesting 7N1 (7 data bits, no parity) switches the RX line to a bit-banged
+ * software UART (GPIO sampling driven by a TIM7 update interrupt) that frames
+ * every byte correctly regardless of pacing. See serial_device.c. */
+#define STM32_SERIAL_7BIT_EMULATION 1
+
 struct serial_s {
     UARTName uart;
     int index;
@@ -64,6 +73,7 @@ struct serial_s {
     uint32_t databits;
     uint32_t stopbits;
     uint32_t parity;
+    uint8_t  bitbang; // non-zero: RX handled by the bit-banged 7N1 software UART
     PinName pin_tx;
     PinName pin_rx;
 #if DEVICE_SERIAL_ASYNCH

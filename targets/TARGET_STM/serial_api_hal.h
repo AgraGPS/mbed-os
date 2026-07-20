@@ -59,6 +59,19 @@ extern "C" {
  */
 HAL_StatusTypeDef init_uart(serial_t *obj);
 
+#if defined(STM32_SERIAL_7BIT_EMULATION)
+/* Bit-banged 7N1 software-UART receiver (implemented per-target in
+ * serial_device.c). Used when the hardware USART cannot frame 7-bit,
+ * no-parity data. Only the RX path is emulated; TX still uses the USART. */
+// The engine re-detects the start edge on every frame, so byte framing holds
+// even for gapless traffic that would desync an 8N1-plus-mask workaround.
+void serial7n1_bitbang_configure(serial_t *obj); // bind RX pin, mark obj as bit-banged
+void serial7n1_bitbang_teardown(serial_t *obj);  // stop sampling, release the timer
+void serial7n1_bitbang_set_irq(serial_t *obj, uint32_t enable); // start/stop RX sampling
+int  serial7n1_bitbang_readable(serial_t *obj);  // non-zero if a byte is buffered
+int  serial7n1_bitbang_getc(serial_t *obj);      // pop one received 7-bit byte
+#endif
+
 #ifdef __cplusplus
 }
 #endif
